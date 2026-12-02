@@ -42,27 +42,21 @@ class ExpiryDetector:
         self.reader = easyocr.Reader(["en"], gpu=use_gpu, verbose=False)
 
     @staticmethod
-    def _preprocess_crop(crop_bgr: np.ndarray) -> np.ndarray:
-        """Upscale small crops, sharpen slightly, and add quiet-zone border for OCR."""
-        h, w = crop_bgr.shape[:2]
-        target_h = 120.0
-        if h < target_h:
-            scale = max(2.5, target_h / max(h, 1))
-            crop_bgr = cv2.resize(
-                crop_bgr,
+    def _prepare_ocr_image(gray_or_channel: np.ndarray) -> np.ndarray:
+        """Resize gently and add quiet-zone border without distorting dot-matrix digits."""
+        h, w = gray_or_channel.shape[:2]
+        if h < 100:
+            scale = max(2.0, 100.0 / max(h, 1))
+            gray_or_channel = cv2.resize(
+                gray_or_channel,
                 (int(w * scale), int(h * scale)),
-                interpolation=cv2.INTER_CUBIC,
+                interpolation=cv2.INTER_LINEAR,
             )
 
-        gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
-        # Penajaman ringan (unsharp mask) tanpa merusak celah antar-angka
-        blurred = cv2.GaussianBlur(gray, (0, 0), 1.5)
-        sharpened = cv2.addWeighted(gray, 1.5, blurred, -0.5, 0)
-
-        # Tambah bingkai tepi agar karakter pertama & terakhir tidak terpotong
-        border_val = int(np.percentile(sharpened, 85))
-        padded = cv2.copyMakeBorder(
-            sharpened,
+        smooth = cv2.GaussianBlur(gray_or_channel, (3, 3), 0)
+        border_val = int(np.percentile(smooth, 88))
+        return cv2.copyMakeBorder(
+            smooth,
             top=24,
             bottom=24,
             left=28,
@@ -70,35 +64,43 @@ class ExpiryDetector:
             borderType=cv2.BORDER_CONSTANT,
             value=border_val,
         )
-        return padded
 
     def _read_date_text(self, crop_bgr: np.ndarray) -> str:
-        """Run OCR on preprocessed crop, falling back to raw grayscale if needed."""
+        """Try standard grayscale first (works for all colors), then fallback to highest-contrast channel."""
         allow_chars = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz./- :"
-        processed = self._preprocess_crop(crop_bgr)
 
-        texts = self.reader.readtext(
-            processed,
+        # 1. Kandidat utama: Grayscale standar (universal untuk semua kemasan)
+        gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
+        img_gray = self._prepare_ocr_image(gray)
+        texts_gray = self.reader.readtext(
+            img_gray,
             detail=0,
             paragraph=False,
             allowlist=allow_chars,
+            mag_ratio=1.5,
+            width_ths=1.0,
         )
-        raw_text = " ".join(texts).strip()
+        best_text = " ".join(texts_gray).strip()
 
-        # Fallback jika hasil terlalu pendek (< 4 karakter)
-        if len(raw_text) < 4:
-            gray_fallback = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
-            texts_fb = self.reader.readtext(
-                gray_fallback,
+        # 2. Kandidat cadangan: Jika teks belum membentuk tanggal (>= 6 karakter), pilih channel warna dengan kontras tertinggi
+        if len(best_text) < 6:
+            channels = cv2.split(crop_bgr)  # B, G, R
+            # Pilih channel dengan standar deviasi (kontras) paling tinggi
+            best_channel = max(channels, key=lambda c: float(np.std(c)))
+            img_contrast = self._prepare_ocr_image(best_channel)
+            texts_alt = self.reader.readtext(
+                img_contrast,
                 detail=0,
                 paragraph=False,
                 allowlist=allow_chars,
+                mag_ratio=1.5,
+                width_ths=1.0,
             )
-            fb_text = " ".join(texts_fb).strip()
-            if len(fb_text) > len(raw_text):
-                raw_text = fb_text
+            alt_text = " ".join(texts_alt).strip()
+            if len(alt_text) > len(best_text):
+                best_text = alt_text
 
-        return raw_text
+        return best_text
 
     def detect(
         self,
