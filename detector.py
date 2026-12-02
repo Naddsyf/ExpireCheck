@@ -43,18 +43,62 @@ class ExpiryDetector:
 
     @staticmethod
     def _preprocess_crop(crop_bgr: np.ndarray) -> np.ndarray:
-        """Upscale small crops and enhance contrast to improve OCR accuracy."""
+        """Upscale small crops, sharpen slightly, and add quiet-zone border for OCR."""
         h, w = crop_bgr.shape[:2]
-        if h < 80:
-            scale = max(2.0, 80.0 / max(h, 1))
+        target_h = 120.0
+        if h < target_h:
+            scale = max(2.5, target_h / max(h, 1))
             crop_bgr = cv2.resize(
                 crop_bgr,
                 (int(w * scale), int(h * scale)),
                 interpolation=cv2.INTER_CUBIC,
             )
+
         gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
-        clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
-        return clahe.apply(gray)
+        # Penajaman ringan (unsharp mask) tanpa merusak celah antar-angka
+        blurred = cv2.GaussianBlur(gray, (0, 0), 1.5)
+        sharpened = cv2.addWeighted(gray, 1.5, blurred, -0.5, 0)
+
+        # Tambah bingkai tepi agar karakter pertama & terakhir tidak terpotong
+        border_val = int(np.percentile(sharpened, 85))
+        padded = cv2.copyMakeBorder(
+            sharpened,
+            top=24,
+            bottom=24,
+            left=28,
+            right=28,
+            borderType=cv2.BORDER_CONSTANT,
+            value=border_val,
+        )
+        return padded
+
+    def _read_date_text(self, crop_bgr: np.ndarray) -> str:
+        """Run OCR on preprocessed crop, falling back to raw grayscale if needed."""
+        allow_chars = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz./- :"
+        processed = self._preprocess_crop(crop_bgr)
+
+        texts = self.reader.readtext(
+            processed,
+            detail=0,
+            paragraph=False,
+            allowlist=allow_chars,
+        )
+        raw_text = " ".join(texts).strip()
+
+        # Fallback jika hasil terlalu pendek (< 4 karakter)
+        if len(raw_text) < 4:
+            gray_fallback = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
+            texts_fb = self.reader.readtext(
+                gray_fallback,
+                detail=0,
+                paragraph=False,
+                allowlist=allow_chars,
+            )
+            fb_text = " ".join(texts_fb).strip()
+            if len(fb_text) > len(raw_text):
+                raw_text = fb_text
+
+        return raw_text
 
     def detect(
         self,
@@ -87,17 +131,15 @@ class ExpiryDetector:
                 cls_name = str(names.get(cls_id, "Date"))
 
                 if run_ocr:
-                    pad_x = max(4, int((x2 - x1) * 0.08))
-                    pad_y = max(4, int((y2 - y1) * 0.12))
+                    pad_x = max(10, int((x2 - x1) * 0.15))
+                    pad_y = max(10, int((y2 - y1) * 0.20))
                     cx1 = max(0, x1 - pad_x)
                     cy1 = max(0, y1 - pad_y)
                     cx2 = min(img_w, x2 + pad_x)
                     cy2 = min(img_h, y2 + pad_y)
 
                     crop = image_bgr[cy1:cy2, cx1:cx2]
-                    processed = self._preprocess_crop(crop)
-                    ocr_texts = self.reader.readtext(processed, detail=0, paragraph=True)
-                    raw_text = " ".join(ocr_texts).strip()
+                    raw_text = self._read_date_text(crop)
                     expiry = evaluate_expiry(raw_text, reference_date=reference_date)
                 else:
                     expiry = ParsedExpiry(
