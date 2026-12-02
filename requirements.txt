@@ -1,0 +1,7 @@
+streamlit
+streamlit-webrtc
+tornado
+ultralytics
+easyocr
+pillow
+av
