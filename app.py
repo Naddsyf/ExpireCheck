@@ -11,6 +11,8 @@ import cv2
 import numpy as np
 import streamlit as st
 from PIL import Image
+from pillow_heif import register_heif_opener
+register_heif_opener()
 from streamlit_webrtc import VideoProcessorBase, WebRtcMode, webrtc_streamer
 
 from detector import DetectionResult, ExpiryDetector, pick_primary_expiry
@@ -523,8 +525,8 @@ def render_scanner(detector: ExpiryDetector, confidence: float, ref_date: dateti
     # --- TAB 1: IMAGE ---
     with tab_img:
         uploaded_img = st.file_uploader(
-            "Seret & lepas atau pilih gambar produk (JPG, JPEG, PNG, WEBP)",
-            type=["jpg", "jpeg", "png", "webp"],
+            "Seret & lepas atau pilih gambar produk (JPG, JPEG, PNG, WEBP, HEIC, HEIF)",
+            type=["jpg", "jpeg", "png", "webp", "heic", "heif"],
             key=f"uploader_img_{st.session_state.img_uploader_key}",
         )
         if uploaded_img is not None:
