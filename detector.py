@@ -42,65 +42,78 @@ class ExpiryDetector:
         self.reader = easyocr.Reader(["en"], gpu=use_gpu, verbose=False)
 
     @staticmethod
-    def _prepare_ocr_image(gray_or_channel: np.ndarray) -> np.ndarray:
-        """Resize gently and add quiet-zone border without distorting dot-matrix digits."""
-        h, w = gray_or_channel.shape[:2]
-        if h < 100:
-            scale = max(2.0, 100.0 / max(h, 1))
-            gray_or_channel = cv2.resize(
-                gray_or_channel,
-                (int(w * scale), int(h * scale)),
-                interpolation=cv2.INTER_LINEAR,
+    def _make_ocr_variants(crop_bgr: np.ndarray) -> List[np.ndarray]:
+        """Create multiple universal preprocessing variants for different label colors & ink types."""
+        h, w = crop_bgr.shape[:2]
+        if h > 0 and h != 96:
+            scale = 96.0 / h
+            resized_bgr = cv2.resize(
+                crop_bgr,
+                (max(1, int(w * scale)), 96),
+                interpolation=cv2.INTER_AREA if scale < 1.0 else cv2.INTER_CUBIC,
             )
+        else:
+            resized_bgr = crop_bgr
 
-        smooth = cv2.GaussianBlur(gray_or_channel, (3, 3), 0)
-        border_val = int(np.percentile(smooth, 88))
-        return cv2.copyMakeBorder(
-            smooth,
-            top=24,
-            bottom=24,
-            left=28,
-            right=28,
-            borderType=cv2.BORDER_CONSTANT,
-            value=border_val,
+        gray = cv2.cvtColor(resized_bgr, cv2.COLOR_BGR2GRAY)
+
+        # Varian 1: Grayscale lembut + border terang (bagus untuk cetakan normal & inkjet)
+        blur = cv2.GaussianBlur(gray, (3, 3), 0)
+        v_gray = cv2.copyMakeBorder(
+            blur,
+            20,
+            20,
+            24,
+            24,
+            cv2.BORDER_CONSTANT,
+            value=int(np.percentile(blur, 85)),
         )
 
-    def _read_date_text(self, crop_bgr: np.ndarray) -> str:
-        """Try standard grayscale first (works for all colors), then fallback to highest-contrast channel."""
+        # Varian 2: Otsu Thresholding otomatis (memisahkan tinta hitam dari latar warna apa pun)
+        _, otsu = cv2.threshold(blur, 0, 255, cv2.THRESH_BINARY + cv2.THRESH_OTSU)
+        if np.mean(otsu) < 127:
+            otsu = cv2.bitwise_not(otsu)
+        v_otsu = cv2.copyMakeBorder(
+            otsu, 20, 20, 24, 24, cv2.BORDER_CONSTANT, value=255
+        )
+
+        # Varian 3: Gambar BGR asli dengan border terang
+        mean_bgr = [int(np.percentile(resized_bgr[:, :, i], 85)) for i in range(3)]
+        v_color = cv2.copyMakeBorder(
+            resized_bgr, 20, 20, 24, 24, cv2.BORDER_CONSTANT, value=mean_bgr
+        )
+
+        return [v_gray, v_otsu, v_color]
+
+    def _read_and_evaluate(
+        self, crop_bgr: np.ndarray, reference_date: Optional[date] = None
+    ) -> ParsedExpiry:
+        """Try OCR across universal variants and return the first one that yields a valid date."""
         allow_chars = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz./- :"
-
-        # 1. Kandidat utama: Grayscale standar (universal untuk semua kemasan)
-        gray = cv2.cvtColor(crop_bgr, cv2.COLOR_BGR2GRAY)
-        img_gray = self._prepare_ocr_image(gray)
-        texts_gray = self.reader.readtext(
-            img_gray,
-            detail=0,
-            paragraph=False,
-            allowlist=allow_chars,
-            mag_ratio=1.5,
-            width_ths=1.0,
+        best_expiry = ParsedExpiry(
+            raw_text="", parsed_date=None, status="Tidak Terbaca", days_left=None
         )
-        best_text = " ".join(texts_gray).strip()
 
-        # 2. Kandidat cadangan: Jika teks belum membentuk tanggal (>= 6 karakter), pilih channel warna dengan kontras tertinggi
-        if len(best_text) < 6:
-            channels = cv2.split(crop_bgr)  # B, G, R
-            # Pilih channel dengan standar deviasi (kontras) paling tinggi
-            best_channel = max(channels, key=lambda c: float(np.std(c)))
-            img_contrast = self._prepare_ocr_image(best_channel)
-            texts_alt = self.reader.readtext(
-                img_contrast,
+        for variant in self._make_ocr_variants(crop_bgr):
+            texts = self.reader.readtext(
+                variant,
                 detail=0,
                 paragraph=False,
                 allowlist=allow_chars,
-                mag_ratio=1.5,
-                width_ths=1.0,
+                width_ths=1.2,
             )
-            alt_text = " ".join(texts_alt).strip()
-            if len(alt_text) > len(best_text):
-                best_text = alt_text
+            raw_text = " ".join(texts).strip()
+            if not raw_text:
+                continue
 
-        return best_text
+            expiry = evaluate_expiry(raw_text, reference_date=reference_date)
+            if expiry.parsed_date is not None:
+                return expiry
+
+            if len(raw_text) > len(best_expiry.raw_text):
+                best_expiry = expiry
+
+        return best_expiry
 
     def detect(
         self,
@@ -141,8 +154,9 @@ class ExpiryDetector:
                     cy2 = min(img_h, y2 + pad_y)
 
                     crop = image_bgr[cy1:cy2, cx1:cx2]
-                    raw_text = self._read_date_text(crop)
-                    expiry = evaluate_expiry(raw_text, reference_date=reference_date)
+                    expiry = self._read_and_evaluate(
+                        crop, reference_date=reference_date
+                    )
                 else:
                     expiry = ParsedExpiry(
                         raw_text="",
