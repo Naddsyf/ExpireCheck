@@ -5,3 +5,4 @@ ultralytics
 easyocr
 pillow
 av
+pillow-heif
